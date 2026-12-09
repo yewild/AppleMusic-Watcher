@@ -170,13 +170,6 @@
     "country": "cn"
   },
   {
-    "song": "一念之间",
-    "artist": "张杰",
-    "country": "cn",
-    "notified": true,
-    "matched_title": "一念之间"
-  },
-  {
     "song": "雨过之后",
     "artist": "刘心",
     "country": "cn"
@@ -200,13 +193,6 @@
     "song": "越问越伤心",
     "artist": "苏永康",
     "country": "cn"
-  },
-  {
-    "song": "同手同脚",
-    "artist": "温岚",
-    "country": "cn",
-    "notified": true,
-    "matched_title": "同手同脚"
   },
   {
     "song": "启示录",
@@ -272,13 +258,6 @@
     "song": "Last Night",
     "artist": "Jewelz",
     "country": "cn"
-  },
-  {
-    "song": "Let me know",
-    "artist": "习谱予",
-    "country": "cn",
-    "notified": true,
-    "matched_title": "Let Me Know"
   },
   {
     "song": "寒鸦少年",
