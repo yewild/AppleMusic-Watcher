@@ -56,19 +56,3 @@ jobs:
             exit 1
           fi
           
-      - name: Commit updated songs.json (if changed)
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add songs.json
-          if git diff --cached --quiet; then
-            echo "没有变化，跳过提交"
-            exit 0
-          fi
-          git commit -m "标记已上架歌曲"
-          # 推送前先拉一次最新的，减少跟Worker那边并发修改冲突的概率
-          for i in 1 2 3; do
-            git pull --rebase --autostash origin main && git push && break
-            echo "推送冲突，重试第 $i 次..."
-            sleep 3
-          done
