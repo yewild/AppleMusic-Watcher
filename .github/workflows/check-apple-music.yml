@@ -3,11 +3,15 @@ name: Check Apple Music Availability
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write   # 需要把"已通知"状态写回 songs.json
+
+concurrency:
+  group: check-apple-music
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -27,6 +31,31 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python check_apple_music.py
 
+      - name: Commit updated songs.json (if changed)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add songs.json
+          if git diff --cached --quiet; then
+            echo "没有变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "标记已上架歌曲"
+          # 推送前先拉一次最新的，减少跟Worker那边并发修改冲突的概率
+          pushed=false
+          for i in 1 2 3; do
+            if git pull --rebase --autostash origin main && git push; then
+              pushed=true
+              break
+            fi
+            echo "推送冲突，重试第 $i 次..."
+            sleep 3
+          done
+          if [ "$pushed" = false ]; then
+            echo "推送失败，已上架标记没有写回，请检查后手动重试"
+            exit 1
+          fi
+          
       - name: Commit updated songs.json (if changed)
         run: |
           git config user.name "github-actions[bot]"
