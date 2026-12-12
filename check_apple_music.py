@@ -64,8 +64,17 @@ def is_match(item, song, artist):
     return any(normalize(p) in found for p in parts if p.strip())
 
 
-def search_apple_music(song, artist, country):
-    """返回搜索到的歌曲列表。网页打不开或结构变了就抛异常（不能当成"没上架"）"""
+def artwork_url_from_web(item):
+    """从网页搜索结果里取封面图，换成 1200x1200 的大图；没有就返回空。"""
+    art = item.get("artwork") or {}
+    url = (art.get("dictionary") or {}).get("url") or art.get("url") or ""
+    if not url:
+        return ""
+    return url.replace("{w}", "1200").replace("{h}", "1200").replace("{f}", "jpg")
+
+
+def search_apple_music_web(song, artist, country):
+    """网页版搜索：返回搜索到的歌曲列表。网页打不开或结构变了就抛异常（不能当成"没上架"）"""
     url = f"https://music.apple.com/{country}/search?term={quote_plus(f'{artist} {song}')}"
     resp = requests.get(url, headers={"User-Agent": UA}, timeout=20)
     resp.raise_for_status()
@@ -92,9 +101,46 @@ def search_apple_music(song, artist, country):
                 "title": item.get("title", ""),
                 "artist": links[0].get("title", ""),
                 "url": (item.get("contentDescriptor") or {}).get("url", ""),
+                "artwork": artwork_url_from_web(item),
             })
         break
     return results
+
+
+def search_itunes(song, artist, country):
+    """官方 iTunes 搜索接口：返回搜索到的歌曲列表。只用于非大陆区。"""
+    resp = requests.get(
+        "https://itunes.apple.com/search",
+        params={"term": f"{artist} {song}", "country": country,
+                "media": "music", "entity": "song", "limit": 20},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    results = []
+    for item in data.get("results", []):
+        art = (item.get("artworkUrl100") or "").replace("100x100bb", "1200x1200bb")
+        results.append({
+            "title": item.get("trackName", ""),
+            "artist": item.get("artistName", ""),
+            "url": item.get("trackViewUrl", ""),
+            "artwork": art,
+        })
+    return results
+
+
+def search_apple_music(song, artist, country):
+    """按国区分流：大陆区只能用网页搜索（实测 iTunes 接口对 cn 一律返回 0 条）；
+    其他区先走官方 iTunes 接口，接口出错或没结果再退回网页搜索。"""
+    if country == "cn":
+        return search_apple_music_web(song, artist, country)
+    try:
+        results = search_itunes(song, artist, country)
+    except Exception:
+        return search_apple_music_web(song, artist, country)
+    if results:
+        return results
+    return search_apple_music_web(song, artist, country)
 
 
 def search_with_retry(*args):
@@ -119,6 +165,24 @@ def escape_html(text):
 
 
 def notify_found(item):
+    # 大图模式：专辑封面大图 + 歌名歌手 + 下面一个进 Apple Music 的按钮，跟游戏推送一个格式。
+    # 没有封面时退回老方式（文字 + 隐藏链接带出预览卡），保证通知不会丢。
+    if item.get("artwork") and item.get("url"):
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+            json={
+                "chat_id": TG_CHAT_ID,
+                "photo": item["artwork"],
+                "caption": f'{escape_html(item["title"])} - {escape_html(item["artist"])}',
+                "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": [[
+                    {"text": "🎵 去 Apple Music 听", "url": item["url"]},
+                ]]},
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
     # 隐藏链接只用来带出下面的歌曲卡片
     send_telegram(
         f'{escape_html(item["title"])} - {escape_html(item["artist"])}'
