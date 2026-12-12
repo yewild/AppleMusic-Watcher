@@ -1,235 +1,189 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-Apple Music 上架检查脚本 —— GitHub Actions 版
-只负责：读取 songs.json，查是否上架，上架了发 Telegram 通知（专辑封面图 + 歌名 + 歌手）。
-不负责：处理 Telegram 聊天指令（那部分现在由 Cloudflare Worker 秒回处理）。
+Apple Music 上架检查脚本（GitHub Actions 运行）
+读取 songs.json -> 查是否上架 -> 上架就发 Telegram 通知。
+聊天指令由 Cloudflare Worker 处理，不在这里。
 """
 
-import os
 import json
-import requests
-from urllib.parse import quote_plus
-from bs4 import BeautifulSoup
-import opencc
-
+import os
 import re
+import time
+import unicodedata
+from datetime import datetime, timezone
+from urllib.parse import quote_plus
 
-_converter = opencc.OpenCC("t2s")  # 统一转成简体再比较，不管输入是繁体还是简体
-
-
-def normalize(text):
-    text = _converter.convert(text)
-    text = text.lower()  # 英文不区分大小写
-    text = re.sub(r"\s+", "", text)  # 去掉所有空格，避免排版差异导致比对失败
-    # 全角符号统一转成半角，避免"（）"和"()"这种视觉一样但编码不同的符号导致误判
-    fullwidth = "（）－·＆／！？：；，。"
-    halfwidth = "()-·&/!?:;,."
-    text = text.translate(str.maketrans(fullwidth, halfwidth))
-    return text
+import opencc
+import requests
+from bs4 import BeautifulSoup
 
 SONGS_FILE = "songs.json"
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "你的BotToken")
-TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "你的ChatID")
+# 非正式版本的关键词
+EXCLUDE_KEYWORDS = [
+    "live", "remix", "instrumental", "karaoke", "demo", "unplugged", "concert",
+    "伴奏", "伴唱", "纯音乐", "现场", "演唱会", "音乐会版", "精简版",
+]
 
-
-def load_songs():
-    if not os.path.exists(SONGS_FILE):
-        return []
-    with open(SONGS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def save_songs(songs):
-    with open(SONGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(songs, f, ensure_ascii=False, indent=2)
+_converter = opencc.OpenCC("t2s")
 
 
-def escape_html(text):
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def simplify(text):
+    """繁转简、全角转半角、转小写（保留空格）"""
+    return unicodedata.normalize("NFKC", _converter.convert(text)).lower()
 
 
-def send_telegram(text, html=False, disable_preview=True):
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        "text": text,
-        "disable_web_page_preview": disable_preview,
-    }
-    if html:
-        payload["parse_mode"] = "HTML"
-    resp = requests.post(url, json=payload, timeout=15)
-    resp.raise_for_status()
+def normalize(text):
+    return re.sub(r"\s+", "", simplify(text))
 
 
-def notify_found(title, artist, url, artwork_url=""):
-    """单行"歌名 - 歌手"，链接藏起来只用来触发下面的小卡片，
-    不再显示"查看详情"这种多余文字（点卡片本身就能跳转）"""
-    title_e = escape_html(title)
-    artist_e = escape_html(artist)
-    text = f'{title_e} - {artist_e}<a href="{url}">&#8203;</a>'
-    send_telegram(text, html=True, disable_preview=False)
+def has_keyword(text, kw):
+    # 英文关键词要求前后不是字母，避免 Alive、Oliver 被当成 live
+    if kw.isascii():
+        return re.search(rf"(?<![a-z]){kw}(?![a-z])", text) is not None
+    return kw in text
 
 
-def send_telegram_photo(photo_url, caption_html):
-    api_url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto"
-    resp = requests.post(api_url, json={
-        "chat_id": TG_CHAT_ID,
-        "photo": photo_url,
-        "caption": caption_html,
-        "parse_mode": "HTML",
-    }, timeout=15)
-    resp.raise_for_status()
+def is_match(item, song, artist):
+    title, wanted = simplify(item["title"]), simplify(song)
+    # 你要找的歌名本身带某个关键词时，这个词不参与过滤
+    if any(has_keyword(title, kw) and not has_keyword(wanted, kw) for kw in EXCLUDE_KEYWORDS):
+        return False
+
+    song_n, title_n = normalize(song), normalize(item["title"])
+    # 单字歌名要求完全相等，避免大量误报
+    if not (song_n == title_n if len(song_n) <= 1 else song_n in title_n):
+        return False
+
+    # 合唱：任意一位歌手对得上就算
+    parts = re.split(r"[,、&/×]|\s+(?:x|feat\.?|ft\.?)\s+", simplify(artist))
+    found = normalize(item["artist"])
+    return any(normalize(p) in found for p in parts if p.strip())
 
 
-def search_apple_music(song, artist, country, debug_song=None):
-    term = quote_plus(f"{artist} {song}")
-    url = f"https://music.apple.com/{country}/search?term={term}"
+def search_apple_music(song, artist, country):
+    """返回搜索到的歌曲列表。网页打不开或结构变了就抛异常（不能当成"没上架"）"""
+    url = f"https://music.apple.com/{country}/search?term={quote_plus(f'{artist} {song}')}"
     resp = requests.get(url, headers={"User-Agent": UA}, timeout=20)
     resp.raise_for_status()
     resp.encoding = "utf-8"
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    script_tag = soup.find("script", {"id": "serialized-server-data"})
-    if not script_tag:
-        return []
+    tag = BeautifulSoup(resp.text, "html.parser").find("script", id="serialized-server-data")
+    if not tag:
+        raise ValueError("苹果网页里找不到数据，可能改版了")
 
-    data = json.loads(script_tag.text)
-
-    sections = None
+    data = json.loads(tag.text)
     try:
-        if isinstance(data, dict) and "data" in data:
-            inner = data["data"]
-            if isinstance(inner, list):
-                sections = inner[0]["data"]["sections"]
-            elif isinstance(inner, dict):
-                sections = inner["sections"]
-        elif isinstance(data, list):
-            sections = data[0]["data"]["sections"]
-    except Exception:
-        return []
-
-    if not sections:
-        return []
-
-    songs_section = None
-    for sec in sections:
-        if "song" in sec.get("id", ""):
-            songs_section = sec
-            break
-    if not songs_section:
-        return []
+        inner = data["data"] if isinstance(data, dict) else data
+        sections = inner["sections"] if isinstance(inner, dict) else inner[0]["data"]["sections"]
+    except (KeyError, IndexError, TypeError):
+        raise ValueError("苹果网页数据结构变了") from None
 
     results = []
-    for item in songs_section.get("items", []):
-        try:
-            title = item.get("title", "")
-            artist_name = item.get("subtitleLinks", [{}])[0].get("title", "")
-            link = item.get("contentDescriptor", {}).get("url", "")
-            artwork = extract_artwork_url(item)
-
-            # 调试：只在这条结果看起来像是我们要找的目标时，才打印完整原始字段，避免刷屏
-            if debug_song and normalize(debug_song) in normalize(title) and not artwork:
-                print(f"    [调试] 没抠到封面图，这条结果的完整原始字段如下：")
-                print(json.dumps(item, ensure_ascii=False)[:3000])
-
-            results.append({"title": title, "artist": artist_name, "url": link, "artwork": artwork})
-        except Exception:
+    for sec in sections:
+        if "song" not in sec.get("id", ""):
             continue
+        for item in sec.get("items", []):
+            links = item.get("subtitleLinks") or [{}]
+            results.append({
+                "title": item.get("title", ""),
+                "artist": links[0].get("title", ""),
+                "url": (item.get("contentDescriptor") or {}).get("url", ""),
+            })
+        break
     return results
 
 
-def extract_artwork_url(item):
-    """拿专辑封面图。真实结构是 item.artwork.dictionary.url（比想象中多套了一层）"""
+def search_with_retry(*args):
     try:
-        artwork = item.get("artwork") or {}
-        info = artwork.get("dictionary") or {}
-        url = info.get("url") or ""
-        if not url:
-            return ""
-        url = url.replace("{w}", "400").replace("{h}", "400")
-        url = url.replace("{c}", "bb").replace("{f}", "jpg")
-        return url
+        return search_apple_music(*args)
     except Exception:
-        return ""
+        time.sleep(5)
+        return search_apple_music(*args)
 
 
-EXCLUDE_KEYWORDS = [
-    "live", "伴奏", "remix", "instrumental", "karaoke", "demo",
-    "精简版", "现场", "音乐会版", "live version", "unplugged",
-    "concert", "演唱会", "伴唱", "纯音乐",
-]
+def send_telegram(text, **extra):
+    resp = requests.post(
+        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+        json={"chat_id": TG_CHAT_ID, "text": text, **extra},
+        timeout=15,
+    )
+    resp.raise_for_status()
 
 
-def is_excluded(title):
-    """过滤掉Live/伴奏/Remix这类非正式版本，避免历史演出录音被误判成"新歌上架\""""
-    title_n = normalize(title)
-    return any(normalize(kw) in title_n for kw in EXCLUDE_KEYWORDS)
+def escape_html(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
-def is_match(item, song, artist):
-    if is_excluded(item["title"]):
-        return False
-
-    song_n = normalize(song)
-    title_n = normalize(item["title"])
-
-    if len(song_n) <= 1:
-        # 歌名只有一个字时，用"完全相等"代替"包含"，避免大量误报
-        song_ok = song_n == title_n
-    else:
-        song_ok = song_n in title_n
-
-    if not song_ok:
-        return False
-
-    # 歌手比对放宽：把你输入的歌手名按常见分隔符拆开，
-    # 只要有一个能在苹果返回的歌手栏位里找到，就算匹配上
-    # （应付"合唱"这种苹果实际显示成 A & B / A、B / A x B 的情况）
-    parts = [p.strip() for p in re.split(r"[,，、&/xX×]| feat\.?| ft\.?", artist) if p.strip()]
-    if not parts:
-        parts = [artist]
-
-    combined_artist = normalize(item["artist"])
-    return any(normalize(p) in combined_artist for p in parts)
+def notify_found(item):
+    # 隐藏链接只用来带出下面的歌曲卡片
+    send_telegram(
+        f'{escape_html(item["title"])} - {escape_html(item["artist"])}'
+        f'<a href="{escape_html(item["url"])}">&#8203;</a>',
+        parse_mode="HTML",
+    )
 
 
 def main():
-    songs = load_songs()
-    songs_changed = False
+    if not os.path.exists(SONGS_FILE):
+        return
+    with open(SONGS_FILE, encoding="utf-8") as f:
+        songs = json.load(f)
 
-    for entry in songs:
-        song = entry["song"]
-        artist = entry["artist"]
-        country = entry.get("country", "cn")
+    changed = False
+    pending = [s for s in songs if not s.get("notified")]
+    failed, errors, empty = [], [], 0
 
-        if entry.get("notified"):
-            print(f"[跳过] 已通知过：{artist} - {song}（{country}）")
-            continue
-
-        print(f"[检查] {artist} - {song}（{country}）...")
+    for entry in pending:
+        song, artist, country = entry["song"], entry["artist"], entry.get("country", "cn")
+        name = f"{artist} - {song}（{country}）"
         try:
-            results = search_apple_music(song, artist, country, debug_song=song)
+            results = search_with_retry(song, artist, country)
         except Exception as e:
-            print(f"  查询出错：{e}")
+            print(f"[查询出错] {name}：{e}")
+            failed.append(entry)
+            errors.append(str(e))
             continue
 
+        empty += not results
         match = next((r for r in results if is_match(r, song, artist)), None)
+        if not match:
+            print(f"[暂未上架] {name}")
+            continue
 
-        if match:
-            notify_found(match["title"], match["artist"], match["url"])
-            print(f"  已发送通知：{match['title']} - {match['artist']}")
-            entry["notified"] = True
-            entry["matched_title"] = match["title"]
-            songs_changed = True
-        else:
-            print("  暂未上架")
+        try:
+            notify_found(match)
+        except Exception as e:
+            # 发送失败就不标记，下次再发；不影响其他歌
+            print(f"[通知发送失败] {name}：{type(e).__name__}")
+            continue
+        print(f"[已通知] {name}")
+        entry["notified"] = True
+        entry["matched_title"] = match["title"]
+        changed = True
 
-    if songs_changed:
-        save_songs(songs)
-        print("songs.json 有更新，交给workflow提交")
+    # 故障提醒：全部查询出错，或 3 首以上全部搜不到任何结果。一天最多一次
+    reason = ""
+    if pending and len(failed) == len(pending):
+        reason = f"全部查询出错：{errors[0][:200]}"
+    elif len(pending) >= 3 and empty == len(pending):
+        reason = "所有歌都搜不到任何结果，苹果网页可能改版了"
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if reason and not any(s.get("alert_date") == today for s in songs):
+        try:
+            send_telegram(f"⚠️ 上架监听可能坏了\n{reason}")
+            pending[0]["alert_date"] = today
+            changed = True
+        except Exception as e:
+            print(f"[提醒发送失败] {type(e).__name__}")
+
+    if changed:
+        with open(SONGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(songs, f, ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":
