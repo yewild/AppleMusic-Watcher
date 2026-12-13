@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write   # 需要把"已通知"状态写回 songs.json
+  actions: write    # 给定时任务续命用
 
 concurrency:
   group: check-apple-music
@@ -55,4 +56,10 @@ jobs:
             echo "推送失败，已上架标记没有写回，请检查后手动重试"
             exit 1
           fi
-          
+
+      # 公开仓库 60 天没动静，GitHub 会停掉定时任务；每次运行重新启用一下
+      - name: Keep schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/check-apple-music.yml/enable"

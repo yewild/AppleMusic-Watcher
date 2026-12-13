@@ -40,6 +40,14 @@ def normalize(text):
     return re.sub(r"\s+", "", simplify(text))
 
 
+def base_title(title):
+    """去掉括号和 " - " 后缀，如「遇到 (国语版)」->「遇到」"""
+    text, n = simplify(title), 1
+    while n:  # 括号可能套着括号，从里往外删
+        text, n = re.subn(r"\s*[(\[【][^()\[\]【】]*[)\]】]", "", text)
+    return re.sub(r"\s+", "", re.split(r"\s+-\s+", text)[0])
+
+
 def has_keyword(text, kw):
     # 英文关键词要求前后不是字母，避免 Alive、Oliver 被当成 live
     if kw.isascii():
@@ -53,9 +61,8 @@ def is_match(item, song, artist):
     if any(has_keyword(title, kw) and not has_keyword(wanted, kw) for kw in EXCLUDE_KEYWORDS):
         return False
 
-    song_n, title_n = normalize(song), normalize(item["title"])
-    # 单字歌名要求完全相等，避免大量误报
-    if not (song_n == title_n if len(song_n) <= 1 else song_n in title_n):
+    # 歌名要完全一致（可忽略标题后缀），避免《遇到》匹配到《遇到你》
+    if normalize(song) not in (normalize(item["title"]), base_title(item["title"])):
         return False
 
     # 合唱：任意一位歌手对得上就算
