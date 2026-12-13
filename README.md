@@ -1,6 +1,6 @@
 # AppleMusic-Watcher
 
-监听指定歌曲是否在 Apple Music 上架，约每三天检查一次（北京时间 20:00 左右），上架后通过 Telegram 机器人通知。
+监听指定歌曲是否在 Apple Music 上架，每天检查一次（北京时间 20:00 左右），上架后通过 Telegram 机器人通知。
 
 - `check_apple_music.py`：检查脚本
 - `songs.json`：监听清单，`notified` 表示已通知过
