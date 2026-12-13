@@ -8,9 +8,9 @@ Apple Music 上架检查脚本（GitHub Actions 运行）
 import json
 import os
 import re
+import subprocess
 import time
 import unicodedata
-from datetime import datetime, timezone
 from urllib.parse import quote_plus
 
 import opencc
@@ -70,7 +70,7 @@ def artwork_url_from_web(item):
     url = (art.get("dictionary") or {}).get("url") or art.get("url") or ""
     if not url:
         return ""
-    return url.replace("{w}", "1200").replace("{h}", "1200").replace("{f}", "jpg")
+    return url.replace("{w}", "1200").replace("{h}", "1200").replace("{c}", "bb").replace("{f}", "jpg")
 
 
 def search_apple_music_web(song, artist, country):
@@ -164,25 +164,30 @@ def escape_html(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
+def send_photo(item):
+    resp = requests.post(
+        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+        json={
+            "chat_id": TG_CHAT_ID,
+            "photo": item["artwork"],
+            "caption": f'{item["title"]} - {item["artist"]}',
+            "reply_markup": {"inline_keyboard": [[
+                {"text": "🎵 去 Apple Music 听", "url": item["url"]},
+            ]]},
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
 def notify_found(item):
-    # 大图模式：专辑封面大图 + 歌名歌手 + 下面一个进 Apple Music 的按钮，跟游戏推送一个格式。
-    # 没有封面时退回老方式（文字 + 隐藏链接带出预览卡），保证通知不会丢。
+    # 优先发封面大图 + 按钮；没有封面或发图失败就退回文字，保证通知不丢
     if item.get("artwork") and item.get("url"):
-        resp = requests.post(
-            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
-            json={
-                "chat_id": TG_CHAT_ID,
-                "photo": item["artwork"],
-                "caption": f'{escape_html(item["title"])} - {escape_html(item["artist"])}',
-                "parse_mode": "HTML",
-                "reply_markup": {"inline_keyboard": [[
-                    {"text": "🎵 去 Apple Music 听", "url": item["url"]},
-                ]]},
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        return
+        try:
+            send_photo(item)
+            return
+        except Exception as e:
+            print(f"[封面发送失败，改发文字] {type(e).__name__}")
     # 隐藏链接只用来带出下面的歌曲卡片
     send_telegram(
         f'{escape_html(item["title"])} - {escape_html(item["artist"])}'
@@ -204,8 +209,8 @@ def save_merged(songs):
     最新文件读不出来或格式坏了就直接报错，绝不拿旧数据覆盖。
     """
     notified = {song_key(s): s for s in songs if s.get("notified")}
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    alert_today = today if any(s.get("alert_date") == today for s in songs) else None
+    # 仓库是开跑时下载的，要先拉一次，才读得到检查期间在电报里做的改动
+    subprocess.run(["git", "pull", "--ff-only"], check=False)
     with open(SONGS_FILE, encoding="utf-8") as f:
         fresh = json.load(f)
     if not isinstance(fresh, list):
@@ -217,11 +222,6 @@ def save_merged(songs):
             entry["notified"] = True
             if old.get("matched_title"):
                 entry["matched_title"] = old["matched_title"]
-            merged_changed = True
-    if alert_today:
-        pending_fresh = [s for s in fresh if not s.get("notified")]
-        if pending_fresh and not any(s.get("alert_date") == alert_today for s in fresh):
-            pending_fresh[0]["alert_date"] = alert_today
             merged_changed = True
     if merged_changed:
         with open(SONGS_FILE, "w", encoding="utf-8") as f:
@@ -266,19 +266,15 @@ def main():
         entry["matched_title"] = match["title"]
         changed = True
 
-    # 故障提醒：全部查询出错，或 3 首以上全部搜不到任何结果。一天最多一次
+    # 故障提醒：半数以上查询出错，或 3 首以上全部搜不到任何结果
     reason = ""
-    if pending and len(failed) == len(pending):
-        reason = f"全部查询出错：{errors[0][:200]}"
+    if len(failed) * 2 > len(pending):
+        reason = f"{len(failed)}/{len(pending)} 首查询出错：{errors[0][:200]}"
     elif len(pending) >= 3 and empty == len(pending):
         reason = "所有歌都搜不到任何结果，苹果网页可能改版了"
-
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if reason and not any(s.get("alert_date") == today for s in songs):
+    if reason:
         try:
             send_telegram(f"⚠️ 上架监听可能坏了\n{reason}")
-            pending[0]["alert_date"] = today
-            changed = True
         except Exception as e:
             print(f"[提醒发送失败] {type(e).__name__}")
 
