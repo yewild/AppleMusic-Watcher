@@ -191,6 +191,43 @@ def notify_found(item):
     )
 
 
+def song_key(entry):
+    """跟 Cloudflare Worker 那边的 songKey 一致：国区 + 歌手 + 歌名（归一化后）。"""
+    return f"{entry.get('country', 'cn')}:{normalize(entry.get('artist', ''))}:{normalize(entry.get('song', ''))}"
+
+
+def save_merged(songs):
+    """写回前重新读一遍 songs.json，把本次的已通知标记合并到最新版本上再写。
+
+    检查进行中有人在 Telegram 加歌/删歌，也不会被这次写回盖掉；
+    新加的歌原样保留，删掉的歌不会复活。
+    最新文件读不出来或格式坏了就直接报错，绝不拿旧数据覆盖。
+    """
+    notified = {song_key(s): s for s in songs if s.get("notified")}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    alert_today = today if any(s.get("alert_date") == today for s in songs) else None
+    with open(SONGS_FILE, encoding="utf-8") as f:
+        fresh = json.load(f)
+    if not isinstance(fresh, list):
+        raise ValueError("songs.json 格式坏了，拒绝写回")
+    merged_changed = False
+    for entry in fresh:
+        old = notified.get(song_key(entry))
+        if old is not None and not entry.get("notified"):
+            entry["notified"] = True
+            if old.get("matched_title"):
+                entry["matched_title"] = old["matched_title"]
+            merged_changed = True
+    if alert_today:
+        pending_fresh = [s for s in fresh if not s.get("notified")]
+        if pending_fresh and not any(s.get("alert_date") == alert_today for s in fresh):
+            pending_fresh[0]["alert_date"] = alert_today
+            merged_changed = True
+    if merged_changed:
+        with open(SONGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(fresh, f, ensure_ascii=False, indent=2)
+
+
 def main():
     if not os.path.exists(SONGS_FILE):
         return
@@ -246,8 +283,8 @@ def main():
             print(f"[提醒发送失败] {type(e).__name__}")
 
     if changed:
-        with open(SONGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(songs, f, ensure_ascii=False, indent=2)
+        # 先合并再写回：在 Telegram 加歌/删歌发生在检查进行中时也不丢
+        save_merged(songs)
 
 
 if __name__ == "__main__":
